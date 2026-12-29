@@ -33,7 +33,9 @@ export async function runVisionPass(
       effort: 'max', // максимальная глубина вычитки
       tools: ['Read'],
       allowedTools: ['Read'],
-      maxTurns: 3,
+      mcpServers: {},
+      strictMcpConfig: true, // без MCP из настроек пользователя: модель уходила в браузер и тратила ходы
+      maxTurns: 10,
       env: cleanEnv(),
     } as any,
   })) {

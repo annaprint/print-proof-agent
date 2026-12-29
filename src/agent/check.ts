@@ -4,6 +4,7 @@ import { q } from '@/lib/db';
 import { runRulePass } from '@/agent/rules';
 import { runLlmPass } from '@/agent/proofread';
 import { runVisionPass } from '@/agent/layout-inspect';
+import { LLM_PART_KIND, llmPartStore } from '@/agent/llm-part-store';
 import { resolveEdits } from '@/agent/resolver';
 import { selectAutoAccept } from '@/agent/auto-accept';
 import { extractUsage, sumUsage, type Usage } from '@/lib/usage';
@@ -65,6 +66,7 @@ export async function runCheck(orderId: number): Promise<void> {
         profile,
         (m) => usages.push(extractUsage(m)),
         (done, total) => q.saveArtifact(orderId, 'llm_progress', { content: JSON.stringify({ done, total }) }),
+        llmPartStore(orderId),
       );
       const tLlm = Date.now() - t1;
 
@@ -149,6 +151,8 @@ export async function runCheck(orderId: number): Promise<void> {
       q.saveArtifact(orderId, 'protocol', { content: JSON.stringify({ ruleMs: 0, ruleCount: 0, llmMs: 0, llmCount: 0, merged: 0, total: 0, autoAccepted: 0, usage: sumUsage(usages) }) });
     }
 
+    // проверка завершена — следующая перепроверка должна пройти заново
+    q.deleteArtifacts(orderId, LLM_PART_KIND);
     q.updateOrderStatus(orderId, 'review');
   } catch (err: any) {
     q.updateOrderStatus(orderId, 'error', String(err?.message ?? err));

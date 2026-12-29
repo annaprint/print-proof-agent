@@ -1,11 +1,15 @@
 // LLM-pass: текст делится на части, по вызову Agent SDK на часть → структурированный список правок.
 // LLM возвращает фрагменты + контекст, span-координаты вычисляет код (LLM ненадёжна в арифметике offsets).
+import { createHash } from 'crypto';
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import type { EditCandidate, ProfileRules } from '@/lib/types';
 import { narrowTruncatedSuggestion } from '@/lib/truncated-suggestion';
 import { chunkText, shiftToBase } from '@/lib/chunk-text';
+import { runResumable, type PartStore } from '@/lib/resumable';
 
 const LLM_CONCURRENCY = 3;
+const LLM_MODEL = 'claude-opus-5-5';
+const LLM_EFFORT = 'max'; // максимальная глубина вычитки
 
 interface LlmEdit {
   original: string;
@@ -38,6 +42,7 @@ export async function runLlmPass(
   profile?: { name: string; rules: ProfileRules },
   onResult?: (resultMessage: unknown) => void, // фактический расход — наружу для протокола
   onProgress?: (done: number, total: number) => void,
+  store?: PartStore<EditCandidate[]>, // готовые части — чтобы продолжить после сбоя
 ): Promise<EditCandidate[]> {
   const style = profile?.rules.stylePrompt ? `\nСтилевые указания клиента: ${profile.rules.stylePrompt}` : '';
   const examples = profile?.rules.examples?.length
@@ -51,35 +56,34 @@ export async function runLlmPass(
     : '';
 
   const chunks = chunkText(text);
-  const results: EditCandidate[][] = new Array(chunks.length);
-  let next = 0;
-  let done = 0;
-  let failed = false;
-  onProgress?.(0, chunks.length);
-
-  // несколько частей параллельно; ошибка любой части (после повтора) валит весь pass — fail-closed
-  const worker = async () => {
-    while (!failed && next < chunks.length) {
-      const i = next++;
-      const chunk = chunks[i];
-      let located: EditCandidate[] | undefined;
-      for (let attempt = 1; !located; attempt++) {
+  // ошибка любой части (после повтора) валит весь pass — fail-closed
+  const results = await runResumable(chunks, {
+    keyOf: (chunk) => chunkKey(buildPrompt(chunk.text, profileNote), baseRevision),
+    run: async (chunk, i) => {
+      for (let attempt = 1; ; attempt++) {
         try {
-          located = await proofreadChunk(chunk.text, profileNote, baseRevision, onResult);
+          return await proofreadChunk(chunk.text, profileNote, baseRevision, onResult);
         } catch (err) {
-          if (attempt >= 2) {
-            failed = true;
-            throw new Error(`часть ${i + 1}/${chunks.length}: ${(err as Error).message}`);
-          }
-          console.error(`[llm-pass] часть ${i + 1}/${chunks.length} упала, повтор:`, (err as Error).message);
+          const label = `часть ${i + 1}/${chunks.length}`;
+          if (attempt >= 2) throw new Error(`${label}: ${(err as Error).message}`);
+          console.error(`[llm-pass] ${label} упала, повтор:`, (err as Error).message);
         }
       }
-      results[i] = shiftToBase(located, chunk.start, text);
-      onProgress?.(++done, chunks.length);
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(LLM_CONCURRENCY, chunks.length) }, worker));
-  return results.flat();
+    },
+    concurrency: LLM_CONCURRENCY,
+    store,
+    onProgress,
+  });
+  return results.flatMap((located, i) => shiftToBase(located, chunks[i].start, text));
+}
+
+function buildPrompt(text: string, profileNote: string): string {
+  return `${profileNote}\nТекст для корректуры (между маркерами):\n<<<НАЧАЛО>>>\n${text}\n<<<КОНЕЦ>>>`;
+}
+
+// ключ меняется вместе с текстом, профилем, инструкцией или моделью — устаревший результат не подхватится
+export function chunkKey(prompt: string, baseRevision: number): string {
+  return createHash('sha256').update(JSON.stringify([LLM_MODEL, LLM_EFFORT, SYSTEM, prompt, baseRevision])).digest('hex');
 }
 
 async function proofreadChunk(
@@ -88,7 +92,7 @@ async function proofreadChunk(
   baseRevision: number,
   onResult?: (resultMessage: unknown) => void,
 ): Promise<EditCandidate[]> {
-  const prompt = `${profileNote}\nТекст для корректуры (между маркерами):\n<<<НАЧАЛО>>>\n${text}\n<<<КОНЕЦ>>>`;
+  const prompt = buildPrompt(text, profileNote);
 
   let raw = '';
   let resultMeta = '';
@@ -96,8 +100,8 @@ async function proofreadChunk(
     prompt,
     options: {
       systemPrompt: SYSTEM,
-      model: 'claude-opus-5-5',
-      effort: 'max', // максимальная глубина вычитки
+      model: LLM_MODEL,
+      effort: LLM_EFFORT,
       tools: [], // чистая текстовая задача — инструменты не нужны
       maxTurns: 1,
       env: cleanEnv(),

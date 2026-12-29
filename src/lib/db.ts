@@ -322,6 +322,9 @@ export const q = {
       id: r.id, path: r.path, content: r.content,
     }));
   },
+  deleteArtifacts(orderId: number, kind: string) {
+    db.prepare('DELETE FROM artifacts WHERE order_id = ? AND kind = ?').run(orderId, kind);
+  },
   getArtifact(orderId: number, kind: string): { path?: string; content?: string } | undefined {
     const r = db.prepare('SELECT * FROM artifacts WHERE order_id = ? AND kind = ? ORDER BY id DESC LIMIT 1').get(orderId, kind) as any;
     return r ? { path: r.path, content: r.content } : undefined;
